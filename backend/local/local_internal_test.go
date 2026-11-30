@@ -1092,6 +1092,8 @@ func testMetadata(t *testing.T, r *fstest.Run, o *Object, when time.Time) {
 		canSetXattrOnLinks = runtime.GOOS != "linux"
 	case "openbsd", "solaris":
 		hasXID, hasAtime = true, true
+	case "haiku":
+		hasXID, hasBtime = true, true
 	case "windows":
 		hasAtime, hasBtime = true, true
 	case "plan9", "js":

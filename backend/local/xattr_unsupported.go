@@ -1,6 +1,6 @@
-// The pkg/xattr module doesn't compile for openbsd or plan9
+// The pkg/xattr module doesn't compile for openbsd or plan9 and has no support for haiku
 
-//go:build openbsd || plan9
+//go:build openbsd || plan9 || haiku
 
 package local
 
