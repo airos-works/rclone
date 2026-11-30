@@ -199,6 +199,16 @@ func findDotConfigConfig(home string) (configDir string, configFile string) {
 	return
 }
 
+// Get path to Haiku user settings subdirectory for rclone and look for existing rclone.conf there
+// (~/config/settings/rclone/rclone.conf)
+func findHaikuConfig(home string) (configDir string, configFile string) {
+	if home != "" {
+		configDir = filepath.Join(home, "config", "settings", "rclone")
+		configFile = findFile(configDir, configFileName)
+	}
+	return
+}
+
 // Look for existing .rclone.conf (legacy hidden filename) in root of user's home directory
 // (~/.rclone.conf)
 func findOldHomeConfig(home string) (configDir string, configFile string) {
@@ -243,6 +253,17 @@ func makeConfigPath() string {
 	// This is also the fallback location for new config
 	// (when $AppData on Windows and $XDG_CONFIG_HOME on Unix is not defined)
 	homeDir, homeDirErr := findHomeDir()
+	// Haiku: ~/config/settings/rclone/rclone.conf
+	// This is also the default location for new config when $XDG_CONFIG_HOME is not defined
+	if runtime.GOOS == "haiku" {
+		var haikuConfigDir string
+		if haikuConfigDir, configFile = findHaikuConfig(homeDir); configFile != "" {
+			return configFile
+		}
+		if primaryConfigDir == "" {
+			primaryConfigDir = haikuConfigDir
+		}
+	}
 	if fallbackConfigDir, configFile = findDotConfigConfig(homeDir); configFile != "" {
 		return configFile
 	}
@@ -784,6 +805,12 @@ func Dump() error {
 // makeCacheDir returns a directory to use for caching.
 func makeCacheDir() (dir string) {
 	dir, err := os.UserCacheDir()
+	if runtime.GOOS == "haiku" && os.Getenv("XDG_CACHE_HOME") == "" {
+		// os.UserCacheDir returns ~/.cache but the Haiku user cache directory is ~/config/cache
+		if home, homeErr := findHomeDir(); homeErr == nil && home != "" {
+			dir, err = filepath.Join(home, "config", "cache"), nil
+		}
+	}
 	if err != nil || dir == "" {
 		fs.Debugf(nil, "Failed to find user cache dir, using temporary directory: %v", err)
 		// if no dir found then use TempDir - we will have a cachedir!
