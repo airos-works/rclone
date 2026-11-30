@@ -1,0 +1,8 @@
+--- a/github.com/skratchdot/open-golang/open/exec.go
++++ b/github.com/skratchdot/open-golang/open/exec.go
+@@ -1,4 +1,4 @@
+-// +build !windows,!darwin
++// +build !windows,!darwin,!haiku
+ 
+ package open
+ 
