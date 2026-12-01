@@ -76,12 +76,20 @@ func TestFindMainShare(t *testing.T) {
 		{"only an unreadable volume", []proton.Volume{testVolume("denied", active)}, "", errDenied},
 		{"photos only", []proton.Volume{testVolume("photos", active)}, "", ErrMainSharePreconditionsFailed},
 		{"device only", []proton.Volume{testVolume("device", active)}, "", ErrMainSharePreconditionsFailed},
-		{"locked only", []proton.Volume{testVolume("locked", locked)}, "", ErrMainSharePreconditionsFailed},
-		{"volume without a share", []proton.Volume{testVolume("", active)}, "", ErrMainSharePreconditionsFailed},
-		{"no volumes", nil, "", ErrMainSharePreconditionsFailed},
+		{"locked only", []proton.Volume{testVolume("locked", locked)}, "", ErrNoActiveVolume},
+		{"volume without a share", []proton.Volume{testVolume("", active)}, "", ErrNoActiveVolume},
+		{"no volumes", nil, "", ErrNoVolume},
+		{"empty list of volumes", []proton.Volume{}, "", ErrNoVolume},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			asked = nil
+			defer func() {
+				for _, id := range asked {
+					if id == "" {
+						t.Errorf("asked for a share without an ID")
+					}
+				}
+			}()
 			got, err := findMainShare(context.Background(), tc.volumes, getShare, testLogger{t})
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) {

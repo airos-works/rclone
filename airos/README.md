@@ -63,7 +63,7 @@ about Haiku (Proton Drive, below).
 | `github.com/pkg/sftp` | uid/gid/link count from `stat`. |
 | `github.com/spf13/afero` | `BADFD` (patch + shim). |
 | `github.com/diskfs/go-diskfs` | squashfs file properties from `stat`. |
-| `github.com/rclone/Proton-API-Bridge` | Not about Haiku: signing in to Proton Drive failed with "the main share assumption has failed" for an account with more than one volume (photos have their own). The main share is now found by looking at each active volume's share (patch + shim, with a test: `GOFLAGS=-mod=vendor go test github.com/rclone/Proton-API-Bridge -run TestFindMainShare` in a tree `airos/build.sh` has vendored). |
+| `github.com/rclone/Proton-API-Bridge` | Not about Haiku: how the main share of a Proton Drive account is found (patch + shim). An account that has never used Proton Drive has no volume; upstream then asked for a share without an ID, and the sign-in failed with "refusing to follow HTTPS to HTTP redirect". It now fails with an error that says to open drive.proton.me once. An account with more than one volume (photos have their own) gets the volume whose share is of type main. Test: `GOFLAGS=-mod=vendor go test github.com/rclone/Proton-API-Bridge -run TestFindMainShare` in a tree `airos/build.sh` has vendored. |
 | `github.com/Azure/azure-sdk-for-go` (`azblob`, `azfile`) | Transfer buffers are plain allocations instead of anonymous memory maps. |
 
 ### rclone itself
