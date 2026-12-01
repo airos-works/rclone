@@ -44,7 +44,8 @@ Haiku build compiles. With a populated module cache the script works with
 
 `airos/shims/<import path>/` holds Haiku-only files that are added to the
 vendored module of that import path. `airos/patches/` holds the few edits
-to existing vendored files, all of them build constraints.
+to existing vendored files: build constraints, and one fix that is not
+about Haiku (Proton Drive, below).
 `airos/shims/go.mod` only keeps the shims out of rclone's own package list
 (`./...`); it is not copied.
 
@@ -62,6 +63,7 @@ to existing vendored files, all of them build constraints.
 | `github.com/pkg/sftp` | uid/gid/link count from `stat`. |
 | `github.com/spf13/afero` | `BADFD` (patch + shim). |
 | `github.com/diskfs/go-diskfs` | squashfs file properties from `stat`. |
+| `github.com/rclone/Proton-API-Bridge` | Not about Haiku: signing in to Proton Drive failed with "the main share assumption has failed" for an account with more than one volume (photos have their own). The main share is now found by looking at each active volume's share (patch + shim, with a test: `GOFLAGS=-mod=vendor go test github.com/rclone/Proton-API-Bridge -run TestFindMainShare` in a tree `airos/build.sh` has vendored). |
 | `github.com/Azure/azure-sdk-for-go` (`azblob`, `azfile`) | Transfer buffers are plain allocations instead of anonymous memory maps. |
 
 ### rclone itself

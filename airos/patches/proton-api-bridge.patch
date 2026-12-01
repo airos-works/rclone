@@ -1,0 +1,53 @@
+--- a/github.com/rclone/Proton-API-Bridge/drive.go
++++ b/github.com/rclone/Proton-API-Bridge/drive.go
+@@ -65,45 +65,16 @@
+ 	}
+ 	// log.Printf("all volumes %#v", volumes)
+ 
+-	mainShareID := ""
+-	for i := range volumes {
+-		// iOS drive: first active volume
+-		if volumes[i].State == proton.VolumeStateActive {
+-			mainShareID = volumes[i].Share.ShareID
+-		}
+-	}
+-	// log.Println("total volumes", len(volumes), "mainShareID", mainShareID)
+-
+ 	/* Get root folder from the main share of the volume */
+-	mainShare, err := getShareByID(ctx, c, mainShareID)
++	// air/OS: findMainShare (main_share.go) in place of taking the last
++	// active volume and looking for its share in the list of all shares
++	mainShare, err := findMainShare(ctx, volumes, func(ctx context.Context, shareID string) (*proton.Share, error) {
++		return getShareByID(ctx, c, shareID)
++	}, config.GetLogger())
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
+ 
+-	// check for main share integrity
+-	{
+-		mainShareCheck := false
+-		shares, err := getAllShares(ctx, c)
+-		if err != nil {
+-			return nil, nil, err
+-		}
+-		for i := range shares {
+-			if shares[i].ShareID == mainShare.ShareID &&
+-				shares[i].LinkID == mainShare.LinkID &&
+-				shares[i].Flags == proton.PrimaryShare &&
+-				shares[i].Type == proton.ShareTypeMain {
+-				mainShareCheck = true
+-			}
+-		}
+-
+-		if !mainShareCheck {
+-			logger := config.GetLogger()
+-			logger.Errorf("mainShare %#v", mainShare)
+-			logger.Errorf("shares %#v", shares)
+-			return nil, nil, ErrMainSharePreconditionsFailed
+-		}
+-	}
+-
+ 	// Note: rootLink's parentLinkID == ""
+ 	/*
+ 		Link holds the tree structure, for the clients, they represent the files and folders of a given volume.
