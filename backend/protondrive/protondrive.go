@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"path"
 	"regexp"
 	"strings"
@@ -394,7 +395,11 @@ func protonDriveAppVersionFromRcloneVersion(version string) string {
 		betaSuffix, betaMetadataParts := protonDriveBetaSuffixAndMetadata(preRelease)
 		return protonDriveJoinAppVersion(appVersion, betaSuffix, append(betaMetadataParts, metadataParts...))
 	default:
-		return fallback
+		// A distribution's build of a release, such as
+		// "1.76.0-airos": the release it is built from, with the
+		// suffix as build metadata. Falling back here would claim
+		// version 1.0.0, which Proton treats as an outdated client.
+		return protonDriveJoinAppVersion(appVersion, "-stable", append(protonDriveMetadataParts(preRelease), metadataParts...))
 	}
 }
 
@@ -449,6 +454,69 @@ func isDecimalString(value string) bool {
 	return true
 }
 
+// httpsUpgradeTransport sends a redirect from HTTPS to plain HTTP on
+// the same host over HTTPS instead.
+//
+// Proton's API answers some requests (GET /drive/shares?ShowAll=1 for
+// one) with a redirect to http://<same host>/<same path>, whose own
+// answer is a redirect back to HTTPS. rclone's transport refuses the
+// plaintext hop, rightly, as the session token would go with it, and
+// the remote can then not be created at all. Asking for the HTTPS
+// address directly reaches the same place without the plaintext
+// request. A redirect to plain HTTP anywhere else is left for the
+// wrapped transport to refuse.
+type httpsUpgradeTransport struct {
+	http.RoundTripper
+}
+
+// RoundTrip implements http.RoundTripper
+func (t httpsUpgradeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if upgraded := upgradeHTTPSDowngrade(req); upgraded != nil {
+		fs.Debugf(nil, "protondrive: redirect to %s: using https instead", req.URL.Redacted())
+		req = upgraded
+	}
+	return t.RoundTripper.RoundTrip(req)
+}
+
+// upgradeHTTPSDowngrade returns a copy of req for HTTPS if req is a
+// redirect to plain HTTP in a chain that started with HTTPS on the
+// same host and on the port that goes with the scheme (or the very
+// same port), and nil if it is anything else.
+func upgradeHTTPSDowngrade(req *http.Request) *http.Request {
+	if req.URL == nil || req.URL.Scheme != "http" || req.Response == nil {
+		return nil
+	}
+	origin := req
+	for origin.Response != nil && origin.Response.Request != nil {
+		origin = origin.Response.Request
+	}
+	if origin == req || origin.URL == nil || origin.URL.Scheme != "https" {
+		return nil
+	}
+	if !strings.EqualFold(origin.URL.Hostname(), req.URL.Hostname()) {
+		return nil
+	}
+	port := req.URL.Port()
+	switch {
+	case port == "" || port == "80":
+		// The default port of one scheme for that of the other
+		port = origin.URL.Port()
+	case port != origin.URL.Port():
+		return nil
+	}
+	upgraded := req.Clone(req.Context())
+	upgraded.URL.Scheme = "https"
+	upgraded.URL.Host = req.URL.Hostname()
+	if strings.Contains(upgraded.URL.Host, ":") {
+		upgraded.URL.Host = "[" + upgraded.URL.Host + "]"
+	}
+	if port != "" && port != "443" {
+		upgraded.URL.Host += ":" + port
+	}
+	upgraded.Host = ""
+	return upgraded
+}
+
 // protonLogger adapts rclone's fs.Debugf/Logf/Errorf into the
 // resty.Logger / common.Logger shape expected by Proton-API-Bridge and
 // go-proton-api so that library output participates in -v / -vv levels
@@ -470,7 +538,7 @@ func newProtonDrive(ctx context.Context, f *Fs, opt *Options, m configmap.Mapper
 	// Route HTTP through rclone's transport so global flags such as
 	// --dump headers, --no-check-certificate, --user-agent, --bind,
 	// --ca-cert and --header all take effect against Proton Drive.
-	config.Transport = fshttp.NewTransport(ctx)
+	config.Transport = httpsUpgradeTransport{fshttp.NewTransport(ctx)}
 
 	// Route bridge and go-proton-api log output through rclone's
 	// logging system so it honours -v / -vv and --log-file.
