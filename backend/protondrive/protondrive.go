@@ -9,6 +9,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coreos/go-semver/semver"
@@ -55,10 +56,50 @@ var (
 	errCanNotPurgeRootDirectory        = errors.New("can't purge root directory")
 	protonDriveInvalidVersionChars     = regexp.MustCompile(`[^0-9A-Za-z.+-]+`)
 
-	// for the auth/deauth handler
-	_mapper        configmap.Mapper
-	_saltedKeyPass string
+	// One Proton session per account in the process: every Fs of a remote
+	// (its root, a folder in it, the one under a crypt remote) shares it.
+	// Proton's refresh tokens are single-use, so sessions that refreshed
+	// apart revoked each other every hour, and the login that followed
+	// failed with the stored, long expired 2FA code (or ran into the
+	// rate limit of auth/v4).
+	sessionsMu sync.Mutex
+	sessions   = map[string]*sharedSession{}
 )
+
+// sharedSession is the ProtonDrive client of an account, and where its
+// refreshed tokens are written.
+type sharedSession struct {
+	mu            sync.Mutex
+	key           string
+	drive         *protonDriveAPI.ProtonDrive
+	uid           string
+	saltedKeyPass string
+	mapper        configmap.Mapper
+}
+
+func (s *sharedSession) auth(auth proton.Auth) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.uid = auth.UID
+	if s.mapper != nil {
+		setConfigMap(s.mapper, auth.UID, auth.AccessToken, auth.RefreshToken, s.saltedKeyPass)
+	}
+}
+
+func (s *sharedSession) deAuth() {
+	s.mu.Lock()
+	m := s.mapper
+	s.uid = ""
+	s.mu.Unlock()
+	if m != nil {
+		clearConfigMap(m)
+	}
+	sessionsMu.Lock()
+	if sessions[s.key] == s {
+		delete(sessions, s.key)
+	}
+	sessionsMu.Unlock()
+}
 
 // Register with Fs
 func init() {
@@ -330,7 +371,6 @@ func getConfigMap(m configmap.Mapper) (uid, accessToken, refreshToken, saltedKey
 	if saltedKeyPass, ok = m.Get(clientSaltedKeyPassKey); !ok {
 		return
 	}
-	_saltedKeyPass = saltedKeyPass
 
 	// empty strings are considered "ok" by m.Get, which is not true business-wise
 	ok = accessToken != "" && uid != "" && refreshToken != "" && saltedKeyPass != ""
@@ -343,22 +383,10 @@ func setConfigMap(m configmap.Mapper, uid, accessToken, refreshToken, saltedKeyP
 	m.Set(clientAccessTokenKey, accessToken)
 	m.Set(clientRefreshTokenKey, refreshToken)
 	m.Set(clientSaltedKeyPassKey, saltedKeyPass)
-	_saltedKeyPass = saltedKeyPass
 }
 
 func clearConfigMap(m configmap.Mapper) {
 	setConfigMap(m, "", "", "", "")
-	_saltedKeyPass = ""
-}
-
-func authHandler(auth proton.Auth) {
-	// fs.Debugf("authHandler called")
-	setConfigMap(_mapper, auth.UID, auth.AccessToken, auth.RefreshToken, _saltedKeyPass)
-}
-
-func deAuthHandler() {
-	// fs.Debugf("deAuthHandler called")
-	clearConfigMap(_mapper)
 }
 
 func protonDriveAppVersionFromRcloneVersion(version string) string {
@@ -463,7 +491,43 @@ func (l protonLogger) Errorf(format string, v ...any) { fs.Errorf(l.f, format, v
 func (l protonLogger) Warnf(format string, v ...any)  { fs.Logf(l.f, format, v...) }
 func (l protonLogger) Debugf(format string, v ...any) { fs.Debugf(l.f, format, v...) }
 
-func newProtonDrive(ctx context.Context, f *Fs, opt *Options, m configmap.Mapper) (*protonDriveAPI.ProtonDrive, error) {
+// sharedProtonDrive returns the account's session, made the first time and
+// shared by the remote's other Fs after that, as long as the configuration
+// names the same session (a new sign-in starts a new one).
+func sharedProtonDrive(ctx context.Context, f *Fs, opt *Options, m configmap.Mapper) (*protonDriveAPI.ProtonDrive, error) {
+	key := f.name + "\x00" + opt.Username
+	uid, _ := m.Get(clientUIDKey)
+
+	sessionsMu.Lock()
+	defer sessionsMu.Unlock()
+	if s := sessions[key]; s != nil {
+		s.mu.Lock()
+		reuse := s.uid != "" && s.uid == uid
+		if reuse {
+			s.mapper = m
+		}
+		s.mu.Unlock()
+		if reuse {
+			fs.Debugf(f, "Sharing the account's Proton session")
+			return s.drive, nil
+		}
+	}
+	s := &sharedSession{key: key, mapper: m}
+	drive, err := newProtonDrive(ctx, f, opt, m, s)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	s.drive = drive
+	if s.uid == "" {
+		s.uid, _ = m.Get(clientUIDKey)
+	}
+	s.mu.Unlock()
+	sessions[key] = s
+	return drive, nil
+}
+
+func newProtonDrive(ctx context.Context, f *Fs, opt *Options, m configmap.Mapper, s *sharedSession) (*protonDriveAPI.ProtonDrive, error) {
 	config := protonDriveAPI.NewDefaultConfig()
 	config.AppVersion = opt.AppVersion
 	if config.AppVersion == "" {
@@ -485,7 +549,7 @@ func newProtonDrive(ctx context.Context, f *Fs, opt *Options, m configmap.Mapper
 
 	// let's see if we have the cached access credential
 	uid, accessToken, refreshToken, saltedKeyPass, hasUseReusableLoginCredentials := getConfigMap(m)
-	_saltedKeyPass = saltedKeyPass
+	s.saltedKeyPass = saltedKeyPass
 
 	if hasUseReusableLoginCredentials {
 		fs.Debugf(f, "Has cached credentials")
@@ -496,7 +560,7 @@ func newProtonDrive(ctx context.Context, f *Fs, opt *Options, m configmap.Mapper
 		config.ReusableCredential.RefreshToken = refreshToken
 		config.ReusableCredential.SaltedKeyPass = saltedKeyPass
 
-		protonDrive /* credential will be nil since access credentials are passed in */, _, err := protonDriveAPI.NewProtonDrive(ctx, config, authHandler, deAuthHandler)
+		protonDrive /* credential will be nil since access credentials are passed in */, _, err := protonDriveAPI.NewProtonDrive(ctx, config, s.auth, s.deAuth)
 		if err != nil {
 			fs.Debugf(f, "Cached credential doesn't work, clearing and using the fallback login method")
 			// clear the access token on failure
@@ -526,12 +590,16 @@ func newProtonDrive(ctx context.Context, f *Fs, opt *Options, m configmap.Mapper
 		}
 		config.FirstLoginCredential.TwoFA = code
 	}
-	protonDrive, auth, err := protonDriveAPI.NewProtonDrive(ctx, config, authHandler, deAuthHandler)
+	protonDrive, auth, err := protonDriveAPI.NewProtonDrive(ctx, config, s.auth, s.deAuth)
 	if err != nil {
 		return nil, fmt.Errorf("couldn't initialize a new proton drive instance: %w", err)
 	}
 
 	fs.Debugf(f, "Used username and password to initialize the ProtonDrive API")
+	s.mu.Lock()
+	s.uid = auth.UID
+	s.saltedKeyPass = auth.SaltedKeyPass
+	s.mu.Unlock()
 	setConfigMap(m, auth.UID, auth.AccessToken, auth.RefreshToken, auth.SaltedKeyPass)
 
 	return protonDrive, nil
@@ -540,7 +608,6 @@ func newProtonDrive(ctx context.Context, f *Fs, opt *Options, m configmap.Mapper
 // NewFs constructs an Fs from the path, container:path
 func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
 	// pacer is not used in NewFs()
-	_mapper = m
 
 	// Parse config into Options struct
 	opt := new(Options)
@@ -595,7 +662,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		NoMultiThreading: true,
 	}).Fill(ctx, f)
 
-	protonDrive, err := newProtonDrive(ctx, f, opt, m)
+	protonDrive, err := sharedProtonDrive(ctx, f, opt, m)
 	if err != nil {
 		return nil, err
 	}
