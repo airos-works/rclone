@@ -601,16 +601,15 @@ func newProtonDrive(ctx context.Context, f *Fs, opt *Options, m configmap.Mapper
 	}
 
 	// air/OS: a two-factor code is good for one sign-in. The one used is
-	// noted (client_used_2fa), and never sent again; in a configuration
-	// from before the note, a code next to a session was used for it.
-	// Without a usable code, an account that needs one is not logged in:
-	// a login that cannot succeed counts against Proton's limit on them.
-	usedCode, usedKnown := m.Get(clientUsedTwoFAKey)
-	_, hadSession := m.Get(clientUIDKey)
+	// noted (client_used_2fa), and never sent again. Without a usable code,
+	// an account that needs one is not logged in: a login that cannot
+	// succeed counts against Proton's limit on them. (Whether a session
+	// was there before cannot be told from client_uid: as a registered
+	// option, it reads as set, to "", in a new configuration too.)
+	usedCode, _ := m.Get(clientUsedTwoFAKey)
 	needsCode := usedCode != ""
-	if opt.TwoFA != "" && (opt.TwoFA == usedCode || (!usedKnown && hadSession)) {
+	if opt.TwoFA != "" && opt.TwoFA == usedCode {
 		opt.TwoFA = ""
-		needsCode = true
 	}
 	if needsCode && opt.TwoFA == "" && opt.OtpSecretKey == "" {
 		return nil, errors.New("couldn't login: the Proton session ended and this account requires a 2FA code: sign in again")
