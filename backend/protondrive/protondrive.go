@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"path"
 	"regexp"
 	"strings"
@@ -49,6 +50,7 @@ const (
 	clientAccessTokenKey   = "client_access_token"
 	clientRefreshTokenKey  = "client_refresh_token"
 	clientSaltedKeyPassKey = "client_salted_key_pass"
+	clientUsedTwoFAKey     = "client_used_2fa"
 )
 
 var (
@@ -385,6 +387,23 @@ func setConfigMap(m configmap.Mapper, uid, accessToken, refreshToken, saltedKeyP
 	m.Set(clientSaltedKeyPassKey, saltedKeyPass)
 }
 
+// sessionRejected tells whether Proton turned the cached session down (it
+// was revoked or ran out), as go-proton-api decides it: the refresh was
+// refused with 400 or 422 (it de-authenticated then), or a request with 401.
+func sessionRejected(err error) bool {
+	if strings.Contains(err.Error(), "de-auth") {
+		return true
+	}
+	var apiErr *proton.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.Status {
+		case http.StatusBadRequest, http.StatusUnauthorized, http.StatusUnprocessableEntity:
+			return true
+		}
+	}
+	return false
+}
+
 func clearConfigMap(m configmap.Mapper) {
 	setConfigMap(m, "", "", "", "")
 }
@@ -561,18 +580,40 @@ func newProtonDrive(ctx context.Context, f *Fs, opt *Options, m configmap.Mapper
 		config.ReusableCredential.SaltedKeyPass = saltedKeyPass
 
 		protonDrive /* credential will be nil since access credentials are passed in */, _, err := protonDriveAPI.NewProtonDrive(ctx, config, s.auth, s.deAuth)
-		if err != nil {
-			fs.Debugf(f, "Cached credential doesn't work, clearing and using the fallback login method")
-			// clear the access token on failure
-			clearConfigMap(m)
-
-			fs.Debugf(f, "couldn't initialize a new proton drive instance using cached credentials: %v", err)
-			// we fallback to username+password login -> don't throw an error here
-			// return nil, fmt.Errorf("couldn't initialize a new proton drive instance: %w", err)
-		} else {
+		if err == nil {
 			fs.Debugf(f, "Used cached credential to initialize the ProtonDrive API")
+			// a configuration from before client_used_2fa: the code next
+			// to the session was the one used for it
+			if _, known := m.Get(clientUsedTwoFAKey); !known && opt.TwoFA != "" && opt.OtpSecretKey == "" {
+				m.Set(clientUsedTwoFAKey, opt.TwoFA)
+			}
 			return protonDrive, nil
 		}
+		// air/OS: only a session Proton turned down is given up. Any other
+		// failure (no network yet at boot, 429, 5xx) leaves it for the next
+		// try: dropping it meant a login, with a two-factor code long
+		// expired, each time the network was not there.
+		if !sessionRejected(err) {
+			return nil, fmt.Errorf("couldn't initialize a new proton drive instance: %w", err)
+		}
+		fs.Debugf(f, "Cached credential was turned down, clearing it: %v", err)
+		clearConfigMap(m)
+	}
+
+	// air/OS: a two-factor code is good for one sign-in. The one used is
+	// noted (client_used_2fa), and never sent again; in a configuration
+	// from before the note, a code next to a session was used for it.
+	// Without a usable code, an account that needs one is not logged in:
+	// a login that cannot succeed counts against Proton's limit on them.
+	usedCode, usedKnown := m.Get(clientUsedTwoFAKey)
+	_, hadSession := m.Get(clientUIDKey)
+	needsCode := usedCode != ""
+	if opt.TwoFA != "" && (opt.TwoFA == usedCode || (!usedKnown && hadSession)) {
+		opt.TwoFA = ""
+		needsCode = true
+	}
+	if needsCode && opt.TwoFA == "" && opt.OtpSecretKey == "" {
+		return nil, errors.New("couldn't login: the Proton session ended and this account requires a 2FA code: sign in again")
 	}
 
 	// if not, let's try to log the user in using username and password (and 2FA if required)
@@ -596,6 +637,9 @@ func newProtonDrive(ctx context.Context, f *Fs, opt *Options, m configmap.Mapper
 	}
 
 	fs.Debugf(f, "Used username and password to initialize the ProtonDrive API")
+	if config.FirstLoginCredential.TwoFA != "" && opt.OtpSecretKey == "" {
+		m.Set(clientUsedTwoFAKey, config.FirstLoginCredential.TwoFA)
+	}
 	s.mu.Lock()
 	s.uid = auth.UID
 	s.saltedKeyPass = auth.SaltedKeyPass
