@@ -1,0 +1,22 @@
+--- a/github.com/rclone/go-proton-api/response.go
++++ b/github.com/rclone/go-proton-api/response.go
+@@ -183,7 +183,18 @@
+ }
+ 
+ func catchTooManyRequests(res *resty.Response, _ error) bool {
+-	return res.StatusCode() == http.StatusTooManyRequests || res.StatusCode() == http.StatusServiceUnavailable
++	if res.StatusCode() != http.StatusTooManyRequests && res.StatusCode() != http.StatusServiceUnavailable {
++		return false
++	}
++
++	// air/OS: the wait is capped at a minute (SetRetryMaxWaitTime); asked to
++	// wait longer (Proton limits sign-ins for an hour), retrying sooner only
++	// counts against the limit again: fail now, the caller tries later.
++	if after, err := strconv.Atoi(res.Header().Get("Retry-After")); err == nil && after > 60 {
++		return false
++	}
++
++	return true
+ }
+ 
+ func catchDialError(res *resty.Response, err error) bool {
